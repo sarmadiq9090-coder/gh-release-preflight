@@ -23,7 +23,7 @@ python -m pip install .
 gh-release-preflight OWNER/REPO --json
 ```
 
-The core CLI and batch scanner have no runtime dependencies. JSON Schemas and examples are repository resources, not packaged inside the wheel. Installation from source adds three entry points; only the optional MCP server needs the official MCP SDK. This project is not yet distributed through PyPI.
+The core CLI, batch scanner, watcher, comparison tool, and offline report renderer have no runtime dependencies. JSON Schemas and examples are repository resources, not packaged inside the wheel. Installation from source adds six entry points; only the optional MCP server needs the official MCP SDK. This project is not yet distributed through PyPI.
 
 ## AI agent usage
 
@@ -58,6 +58,42 @@ Example excerpt (illustrative, not a live repository result):
 ```
 
 Use it with Codex, Claude Code, Cursor, Copilot, or any agent that can run a terminal command. No AI API or model subscription is required.
+
+## Before publication, watch CI, and compare snapshots
+
+Check a named branch before a GitHub Release exists. Candidate mode omits release-only
+checks and treats missing, skipped, neutral, or incompletely observed CI as failures.
+Use an exact expected SHA to prevent accidental inspection of a different commit.
+
+```sh
+gh-release-preflight OWNER/REPO --phase candidate --branch main --expected-head FULL_COMMIT_SHA --require-workflow CI --json > candidate.json
+gh-release-watch OWNER/REPO --branch main --expected-head FULL_COMMIT_SHA --require-workflow CI --timeout 120 --json
+gh-release-compare previous.json candidate.json --json
+gh-release-report candidate.json --output readiness.html
+```
+
+Open `readiness.html` in any modern browser for a responsive, light/dark,
+read-only report with actionable failures first and expandable evidence. It works offline,
+has no JavaScript or third-party resources, and never overwrites existing files.
+The terminal view also prioritizes failures and displays a severity summary. For AI tools,
+continue using `--json`.
+
+The watcher observes named **push** workflows, stops on failure, timeout, incomplete
+evidence or a changed branch head, and never reruns workflows. Exit 0 means the named
+workflows succeeded, 1 means a named workflow failed, and 2 means an incomplete
+observation or timeout. Its 5–600 second polling budget excludes initial ref resolution;
+individual network requests have their own timeout. Use a separate candidate inspection
+to check additional workflows and check-run requirements.
+
+Comparison accepts complete single reports and full batch reports (`--full`),
+with matching repository, branch, phase and batch membership. It flags worsening
+statuses, removed checks and changes to policy as regressions requiring review (exit 1).
+Exit 0 is **no regression**, not necessarily a passing release; exit 2 is invalid or incomplete input.
+Old schema-version 1 reports without policy metadata remain comparable, but cannot
+establish whether policy changed. Snapshot inputs are limited to 8 MiB. Machine-readable results are documented in [watch.schema.json](watch.schema.json) and [comparison.schema.json](comparison.schema.json).
+
+See [examples/candidate-policy.json](examples/candidate-policy.json) for a reusable
+candidate policy. See [QUALITY.md](QUALITY.md) for packaging and attestation details.
 
 ## Inspect multiple repositories
 
@@ -168,6 +204,8 @@ Status values are `pass`, `fail`, `warn`, and `info`. The overall result ignores
 | 1 | At least one failed check, or a warning in strict mode |
 | 2 | Inspection could not be completed (invalid input, access, API, or network error) |
 
+The MCP server also exposes `wait_for_ci` with the same repository allowlist, named workflows, optional branch and expected SHA, and a 120-second maximum polling budget. HTML generation and snapshot comparison are local CLI operations, not MCP filesystem tools.
+
 ## GitHub Actions integration
 
 Use this repository as a composite action in a diagnostic workflow. Pin the reference to a reviewed immutable commit SHA, not a floating branch. Requires Python 3.10+ on your runner.
@@ -192,6 +230,29 @@ steps:
 The action exposes compact JSON as the step output `report`. If you want to use a local policy, check out your repository first, then set the optional `policy` input to its file path.
 
 Run this in a separate scheduled/manual diagnostic workflow for a target repository whose CI is already complete. A push workflow on the same current commit will observe itself as unfinished; do not use this action as a required check in that workflow. Cross-repository private access needs an appropriately scoped read-only token.
+
+## Distribution and verification
+
+The CI quality job builds two independent byte-identical core wheels using pinned
+build tools, installs one in a clean virtual environment, and uploads the wheel,
+SHA-256 manifest and CycloneDX 1.6 SBOM. The SBOM covers the core wheel only;
+optional MCP dependencies are resolved separately at installation.
+
+Maintainers can configure the `pypi` environment and a [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/)
+(repository owner `sarmadiq9090-coder`, repository `gh-release-preflight`, workflow
+`release.yml`, environment `pypi`). After all CI jobs pass and the approved
+`vVERSION` tag points to the selected main commit, manually dispatch the approved
+release workflow. Publishing to PyPI is opt-in and must be configured separately.
+The workflow attests the wheel's build provenance and its SBOM. Verify using the
+official GitHub CLI:
+
+```sh
+gh attestation verify gh_release_preflight-0.3.0-py3-none-any.whl --repo sarmadiq9090-coder/gh-release-preflight
+```
+
+No PyPI availability or successful attestation is claimed before the workflow
+has actually completed. Configure protected tags and environment restrictions,
+including maintainer approval where supported.
 
 ## Boundaries and security
 

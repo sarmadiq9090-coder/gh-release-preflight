@@ -12,6 +12,15 @@ inputs:
     description: Treat warnings as a failing exit code
     default: "false"
     required: false
+  phase:
+    description: Optional candidate or published phase override
+    default: ""
+  branch:
+    description: Optional exact branch override
+    default: ""
+  expected-head:
+    description: Optional exact full commit SHA
+    default: ""
   policy:
     description: Optional path to a local JSON policy in the checked-out repository
     default: ""
@@ -30,6 +39,9 @@ runs:
         PREFLIGHT_PATH: ${{ github.action_path }}
         PREFLIGHT_REPOSITORY: ${{ inputs.repository }}
         PREFLIGHT_STRICT: ${{ inputs.strict }}
+        PREFLIGHT_PHASE: ${{ inputs.phase }}
+        PREFLIGHT_BRANCH: ${{ inputs.branch }}
+        PREFLIGHT_HEAD: ${{ inputs.expected-head }}
         PREFLIGHT_POLICY: ${{ inputs.policy }}
       run: |
         case "$PREFLIGHT_STRICT" in
@@ -40,6 +52,9 @@ runs:
         if [[ -n "$PREFLIGHT_POLICY" ]]; then
           args+=(--policy "$PREFLIGHT_POLICY")
         fi
+        if [[ -n "$PREFLIGHT_PHASE" ]]; then args+=(--phase="$PREFLIGHT_PHASE"); fi
+        if [[ -n "$PREFLIGHT_BRANCH" ]]; then args+=(--branch="$PREFLIGHT_BRANCH"); fi
+        if [[ -n "$PREFLIGHT_HEAD" ]]; then args+=(--expected-head="$PREFLIGHT_HEAD"); fi
         report="$(mktemp)"
         trap 'rm -f "$report"' EXIT
         status=0

@@ -4,6 +4,12 @@ Versions follow [Semantic Versioning](https://semver.org/). The project remains 
 
 ## [0.3.0] - Unreleased
 
+- Add exact-branch candidate inspection, expected SHA pinning, and bounded read-only CI monitoring via CLI and MCP.
+- Compare single or full batch snapshots for regressions, removed checks, and changed requirements.
+- Improve terminal readability and add an offline responsive HTML readiness report with escaped evidence.
+- Build two independent byte-identical wheels, generate a core CycloneDX SBOM and checksum manifest, and prepare a gated signed-artifact and optional PyPI Trusted Publishing workflow.
+- Raise the CI line-coverage gate to 90% with additional negative-path tests.
+
 - Add bounded parallel inspection of up to 20 repositories and per-repository policy manifests.
 - Add an optional official-SDK-backed local MCP server and compact agent reports.
 - Add installable Python wheel metadata and command entry points.

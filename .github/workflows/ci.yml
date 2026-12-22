@@ -37,6 +37,9 @@ jobs:
         run: |
           python gh_release_preflight.py --help
           python gh_release_batch.py --help
+          python gh_release_watch.py --help
+          python gh_release_compare.py --help
+          python gh_release_report.py --help
   mcp:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -68,20 +71,38 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install development-only tools
-        run: python -m pip install "setuptools>=77" wheel ruff bandit coverage jsonschema
+        run: python -m pip install setuptools==84.2.1 wheel==0.48.0 ruff bandit coverage jsonschema twine "mcp>=1.29,<2"
       - name: Static checks
         run: |
           python -m ruff check --select E9,F63,F7,F82 .
-          python -m bandit -q -ll gh_release_preflight.py gh_release_batch.py gh_release_mcp.py
+          python -m bandit -q -ll gh_release_preflight.py gh_release_batch.py gh_release_mcp.py gh_release_watch.py gh_release_compare.py gh_release_report.py
       - name: Unit tests, JSON schemas and coverage
         run: |
-          python -m coverage run --source=gh_release_preflight,gh_release_batch,gh_release_mcp -m unittest discover -v
-          python -m coverage report --show-missing --fail-under=75
+          python -m coverage run --source=gh_release_preflight,gh_release_batch,gh_release_mcp,gh_release_watch,gh_release_compare,gh_release_report -m unittest discover -v
+          python -m coverage report --show-missing --fail-under=90
       - name: Build and isolated wheel installation test
-        run: python tools/check_package.py
+        run: |
+          python tools/check_package.py
+          python -m twine check --strict dist/*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preflight-wheel
           path: dist/
           if-no-files-found: error
           retention-days: 14
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install browser test dependency
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Check offline HTML at desktop and mobile widths
+        run: python tools/check_ui.py

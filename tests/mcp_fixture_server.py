@@ -12,4 +12,5 @@ def fake_inspect_many(entries, **kwargs):
 
 if __name__ == "__main__":
     batch.inspect_many = fake_inspect_many
+    batch.api_factory = RepositoryAPI
     raise SystemExit(mcp.main())

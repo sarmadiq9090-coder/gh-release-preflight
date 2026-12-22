@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CI watcher report",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "1"
+        },
+        "tool_version": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "result": {
+          "enum": [
+            "pass",
+            "fail",
+            "timeout",
+            "error"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "head_changed",
+            "incomplete_workflow_page",
+            "required_workflow_unsuccessful",
+            "required_workflows_succeeded",
+            "deadline_reached"
+          ]
+        },
+        "exit_code": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "polls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required_workflows": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 50
+        },
+        "pending_workflows": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "tool_version",
+        "repository",
+        "branch",
+        "head_sha",
+        "result",
+        "reason",
+        "exit_code",
+        "polls",
+        "required_workflows",
+        "pending_workflows",
+        "runs"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "1"
+        },
+        "tool_version": {
+          "type": "string"
+        },
+        "result": {
+          "const": "error"
+        },
+        "exit_code": {
+          "const": 2
+        },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "message"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "tool_version",
+        "result",
+        "exit_code",
+        "error"
+      ]
+    }
+  ]
+}

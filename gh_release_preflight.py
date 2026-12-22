@@ -163,10 +163,11 @@ def verify_local_asset(asset: dict, directory: Path) -> dict:
 
 
 POLICY_KEYS = {"strict", "expected_tag", "required_assets", "required_workflows",
-               "required_checks", "require_release_head", "require_immutable_release"}
+               "required_checks", "require_release_head", "require_immutable_release",
+               "phase", "branch", "expected_head"}
 
 
-def load_json_file(path: Path, label: str = "JSON file") -> object:
+def load_json_file(path: Path, label: str = "JSON file", *, max_bytes: int = 65536) -> object:
     def unique(pairs):
         value = {}
         for key, data in pairs:
@@ -176,9 +177,9 @@ def load_json_file(path: Path, label: str = "JSON file") -> object:
         return value
     try:
         with path.open("rb") as file:
-            raw = file.read(65537)
-        if len(raw) > 65536:
-            raise ValueError(f"{label} exceeds the 64 KiB size limit.")
+            raw = file.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"{label} exceeds the {max_bytes // 1024} KiB size limit.")
         return json.loads(raw, object_pairs_hook=unique)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
         raise ValueError(f"Cannot read or parse {label}.") from None
@@ -198,6 +199,14 @@ def validate_policy(policy: object) -> dict:
                               any(not isinstance(v, str) or not v.strip() or len(v) > 1024
                                   for v in policy[key])):
             raise ValueError(f"Policy {key} must contain at most 50 non-empty strings of up to 1024 characters.")
+    if policy.get("phase", "published") not in ("candidate", "published"):
+        raise ValueError("phase must be candidate or published.")
+    if "branch" in policy:
+        validate_branch(policy["branch"])
+    if "expected_head" in policy:
+        validate_sha(policy["expected_head"])
+    validate_phase(policy.get("phase", "published"), any(policy.get(k) for k in (
+        "expected_tag", "required_assets", "require_release_head", "require_immutable_release")))
     return policy
 
 
@@ -212,46 +221,51 @@ def validate_repository(repo: object) -> str:
     return repo
 
 
+def validate_branch(branch: object) -> str:
+    if (not isinstance(branch, str) or not 1 <= len(branch) <= 255 or
+            branch.startswith("-") or branch.endswith(".") or ".." in branch or
+            "@{" in branch or any(c.isspace() or not c.isprintable() or c in "~^:?*[]\\" for c in branch) or
+            any(not part or part.startswith(".") or part.endswith(".lock") for part in branch.split("/")) or
+            branch == "@"):
+        raise ValueError("Invalid branch name.")
+    return branch
+
+
+def validate_sha(sha: object) -> str:
+    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+        raise ValueError("Expected a full 40-character commit SHA.")
+    return sha.lower()
+
+
+def validate_phase(phase: str, release_only: bool) -> None:
+    if phase not in ("candidate", "published"):
+        raise ValueError("phase must be candidate or published.")
+    if phase == "candidate" and release_only:
+        raise ValueError("Candidate mode cannot use published-release requirements.")
+
+
 def branch_head(api: GitHub, base: str, branch: str) -> str:
     """Resolve the full heads ref, never a potentially ambiguous branch or tag name."""
-    if any(part in {"", ".", ".."} for part in branch.split("/")):
-        raise ApiError("Invalid default branch name.")
+    branch = validate_branch(branch)
     ref = api.get(base + "/git/ref/heads/" + quote(branch, safe="/"))
     obj = ref.get("object", {})
     sha = obj.get("sha")
     if ref.get("ref") != "refs/heads/" + branch or obj.get("type") != "commit" or not isinstance(
             sha, str) or not SHA_RE.fullmatch(sha):
         raise ApiError("GitHub did not return the expected branch commit reference.")
-    return sha
+    return sha.lower()
 
 
-def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
-            required_assets: tuple[str, ...] = (), required_workflows: tuple[str, ...] = (),
-            required_checks: tuple[str, ...] = (), require_release_head: bool = False,
-            verify_local_assets: Path | None = None, require_immutable_release: bool = False) -> dict:
-    repo = validate_repository(repo)
+def current_workflows(api: GitHub, repo: str, branch: str, head: str):
     base = "/repos/" + repo
-    metadata = api.get(base)
-    branch = metadata.get("default_branch")
-    if not isinstance(branch, str) or not branch:
-        raise ApiError("Repository default branch could not be determined.")
-    try:
-        head = branch_head(api, base, branch)
-    except ApiError as exc:
-        if exc.status in (404, 409):
-            raise ApiError("Default branch is empty or unavailable.", exc.status) from None
-        raise
-    if not isinstance(head, str) or not SHA_RE.fullmatch(head):
-        raise ApiError("GitHub did not return a valid head commit SHA.")
-    checks: list[Check] = []
-
     runs_data = api.get(base + "/actions/runs", branch=branch, event="push",
                         head_sha=head, per_page=100)
     runs = runs_data["workflow_runs"]
     latest = {}
     for run in runs:
         # Never mistake stale or scheduled checks for the current commit's CI.
-        if run.get("head_sha") != head or run.get("event") != "push":
+        if (run.get("head_sha") != head or run.get("event") != "push" or
+                run.get("head_branch", branch) != branch):
             continue
         key = run.get("workflow_id")
         if key is None:
@@ -266,11 +280,38 @@ def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
         "url": f"https://github.com/{repo}/actions/runs/{run['id']}"
                if isinstance(run["id"], int) and run["id"] > 0 else None,
     } for run in sorted(latest.values(), key=lambda r: r["id"])]
+    return latest, evidence_runs, runs_data.get("total_count", len(runs)) > len(runs)
+
+
+def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
+            required_assets: tuple[str, ...] = (), required_workflows: tuple[str, ...] = (),
+            required_checks: tuple[str, ...] = (), require_release_head: bool = False,
+            verify_local_assets: Path | None = None, require_immutable_release: bool = False,
+            phase: str = "published", branch: str | None = None, expected_head: str | None = None) -> dict:
+    repo = validate_repository(repo)
+    base = "/repos/" + repo
+    validate_phase(phase, bool(expected_tag is not None or required_assets or require_release_head
+                               or verify_local_assets is not None or require_immutable_release))
+    if expected_head is not None:
+        expected_head = validate_sha(expected_head)
+    branch = validate_branch(branch) if branch is not None else api.get(base).get("default_branch")
+    if not isinstance(branch, str) or not branch:
+        raise ApiError("Repository default branch could not be determined.")
+    try:
+        head = branch_head(api, base, branch)
+    except ApiError as exc:
+        if exc.status in (404, 409):
+            raise ApiError("Selected branch is empty or unavailable.", exc.status) from None
+        raise
+    if expected_head is not None and expected_head != head:
+        raise ApiError("Selected branch does not match the expected commit SHA.")
+    checks: list[Check] = []
+
+    latest, evidence_runs, partial = current_workflows(api, repo, branch, head)
     blockers = [r for r in evidence_runs if r["status"] != "completed" or
                 r["conclusion"] not in {"success", "skipped", "neutral"}]
     successes = sum(r["status"] == "completed" and r["conclusion"] == "success"
                     for r in evidence_runs)
-    partial = runs_data.get("total_count", len(runs)) > len(runs)
     if blockers:
         ci_status, ci_summary = "fail", "Current commit has unsuccessful or unfinished push workflows."
     elif not successes:
@@ -281,6 +322,8 @@ def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
         ci_status, ci_summary = "warn", "Successful workflows coexist with skipped or neutral workflows."
     else:
         ci_status, ci_summary = "pass", "All observed current-commit push workflows succeeded."
+    if phase == "candidate" and ci_status == "warn":
+        ci_status = "fail"
     checks.append(Check("current_ci", ci_status, ci_summary,
                         "Review required checks and failed or missing workflows." if ci_status != "pass"
                         else "Confirm repository-specific release gates before publishing.",
@@ -327,89 +370,90 @@ def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
                              "not_successful": [clean(name) for name in unsuccessful],
                              "partial": partial_checks, "url": f"https://github.com/{repo}/commit/{head}/checks"}))
 
-    try:
-        release = api.get(base + "/releases/latest")
-    except ApiError as exc:
-        if exc.status != 404:
-            raise
-        release = None
-    uploaded = []
-    if release is None:
-        checks.append(Check("latest_release", "warn", "No accessible stable GitHub release was found.",
-                            "Verify release visibility or publish the first stable release when ready.", {}))
-    else:
-        assets = release.get("assets", [])
-        names = [clean(a.get("name", "")) for a in assets]
-        uploaded = [a for a in assets if a.get("state") == "uploaded" and a.get("size", 0) > 0]
-        checksum = [clean(a.get("name", "")) for a in uploaded
-                    if CHECKSUM_RE.search(str(a.get("name", "")))]
-        checks.append(Check("latest_release", "pass", "A stable release is available.",
-                            "Confirm its version is the intended release.",
-                            {"tag": clean(release.get("tag_name", "")),
-                             "published_at": release.get("published_at"),
-                             "immutable": release.get("immutable"),
-                             "url": f"https://github.com/{repo}/releases/tag/{quote(release.get('tag_name', ''), safe='')}"}))
-        checks.append(Check("release_assets", "pass" if uploaded else "warn",
-                            "Non-empty uploaded assets found." if uploaded else
-                            "No non-empty uploaded release assets found.",
-                            "Check installation packages and expected platform coverage.",
-                            {"asset_names": names, "uploaded_count": len(uploaded)}))
-        checks.append(Check("checksum_presence", "pass" if checksum else "warn",
-                            "Checksum-named assets found; contents have NOT been verified." if checksum
-                            else "No checksum-named asset found.",
-                            "Download trusted assets and verify their hashes independently.",
-                            {"candidate_assets": checksum, "verified": False}))
+    if phase == "published":
+        try:
+            release = api.get(base + "/releases/latest")
+        except ApiError as exc:
+            if exc.status != 404:
+                raise
+            release = None
+        uploaded = []
+        if release is None:
+            checks.append(Check("latest_release", "warn", "No accessible stable GitHub release was found.",
+                                "Verify release visibility or publish the first stable release when ready.", {}))
+        else:
+            assets = release.get("assets", [])
+            names = [clean(a.get("name", "")) for a in assets]
+            uploaded = [a for a in assets if a.get("state") == "uploaded" and a.get("size", 0) > 0]
+            checksum = [clean(a.get("name", "")) for a in uploaded
+                        if CHECKSUM_RE.search(str(a.get("name", "")))]
+            checks.append(Check("latest_release", "pass", "A stable release is available.",
+                                "Confirm its version is the intended release.",
+                                {"tag": clean(release.get("tag_name", "")),
+                                 "published_at": release.get("published_at"),
+                                 "immutable": release.get("immutable"),
+                                 "url": f"https://github.com/{repo}/releases/tag/{quote(release.get('tag_name', ''), safe='')}"}))
+            checks.append(Check("release_assets", "pass" if uploaded else "warn",
+                                "Non-empty uploaded assets found." if uploaded else
+                                "No non-empty uploaded release assets found.",
+                                "Check installation packages and expected platform coverage.",
+                                {"asset_names": names, "uploaded_count": len(uploaded)}))
+            checks.append(Check("checksum_presence", "pass" if checksum else "warn",
+                                "Checksum-named assets found; contents have NOT been verified." if checksum
+                                else "No checksum-named asset found.",
+                                "Download trusted assets and verify their hashes independently.",
+                                {"candidate_assets": checksum, "verified": False}))
 
-    if expected_tag is not None:
-        actual_tag = None if release is None else release.get("tag_name")
-        matches = expected_tag == actual_tag
-        checks.append(Check("expected_tag", "pass" if matches else "fail",
-                            "Latest stable release matches the expected tag." if matches else
-                            "Latest stable release does not match the expected tag.",
-                            "Check that the intended version has been published.",
-                            {"expected": clean(expected_tag),
-                             "observed": clean(actual_tag) if actual_tag is not None else None}))
-    if required_assets:
-        uploaded_names = [str(a.get("name", "")) for a in uploaded]
-        missing_assets = [pattern for pattern in required_assets
-                          if not any(fnmatch.fnmatchcase(name, pattern) for name in uploaded_names)]
-        checks.append(Check("required_assets", "fail" if missing_assets else "pass",
-                            "Required asset patterns did not match uploaded files." if missing_assets else
-                            "Every required asset pattern matched a non-empty uploaded file.",
-                            "Verify platform-specific build and upload steps for missing assets.",
-                            {"required_patterns": [clean(pattern) for pattern in required_assets],
-                             "missing_patterns": [clean(pattern) for pattern in missing_assets]}))
+        if expected_tag is not None:
+            actual_tag = None if release is None else release.get("tag_name")
+            matches = expected_tag == actual_tag
+            checks.append(Check("expected_tag", "pass" if matches else "fail",
+                                "Latest stable release matches the expected tag." if matches else
+                                "Latest stable release does not match the expected tag.",
+                                "Check that the intended version has been published.",
+                                {"expected": clean(expected_tag),
+                                 "observed": clean(actual_tag) if actual_tag is not None else None}))
+        if required_assets:
+            uploaded_names = [str(a.get("name", "")) for a in uploaded]
+            missing_assets = [pattern for pattern in required_assets
+                              if not any(fnmatch.fnmatchcase(name, pattern) for name in uploaded_names)]
+            checks.append(Check("required_assets", "fail" if missing_assets else "pass",
+                                "Required asset patterns did not match uploaded files." if missing_assets else
+                                "Every required asset pattern matched a non-empty uploaded file.",
+                                "Verify platform-specific build and upload steps for missing assets.",
+                                {"required_patterns": [clean(pattern) for pattern in required_assets],
+                                 "missing_patterns": [clean(pattern) for pattern in missing_assets]}))
 
-    if require_release_head:
-        actual = None
-        if release is not None and release.get("tag_name"):
-            try:
-                actual = resolve_tag_commit(api, base, release["tag_name"])
-            except ApiError as exc:
-                if exc.status != 404:
-                    raise
-        matches = actual == head
-        checks.append(Check("release_head", "pass" if matches else "fail",
-                            "The latest release tag resolves to the inspected commit." if matches else
-                            "The latest release tag does not resolve to the inspected commit.",
-                            "Investigate the tag and release commit before distributing assets.",
-                            {"release_commit_sha": actual, "head_sha": head}))
-    if require_immutable_release:
-        immutable = release is not None and release.get("immutable") is True
-        checks.append(Check("immutable_release", "pass" if immutable else "fail",
-                            "GitHub reports the latest release as immutable." if immutable else
-                            "GitHub does not report an immutable latest release.",
-                            "Review immutable release settings and validate the release attestation with GitHub CLI.",
-                            {"immutable": release.get("immutable") if release is not None else None,
-                             "attestation_verified": False}))
-    if verify_local_assets is not None:
-        results = [verify_local_asset(a, verify_local_assets) for a in uploaded]
-        failed = not results or any(r["status"] != "pass" for r in results)
-        checks.append(Check("local_asset_integrity", "fail" if failed else "pass",
-                            "One or more local release assets could not be verified." if failed else
-                            "Local asset sizes and SHA-256 digests match GitHub release metadata.",
-                            "Obtain the expected files from a trusted source and verify their provenance.",
-                            {"assets": results, "digest_source": "GitHub release asset metadata"}))
+        if require_release_head:
+            actual = None
+            if release is not None and release.get("tag_name"):
+                try:
+                    actual = resolve_tag_commit(api, base, release["tag_name"])
+                except ApiError as exc:
+                    if exc.status != 404:
+                        raise
+            matches = actual == head
+            checks.append(Check("release_head", "pass" if matches else "fail",
+                                "The latest release tag resolves to the inspected commit." if matches else
+                                "The latest release tag does not resolve to the inspected commit.",
+                                "Investigate the tag and release commit before distributing assets.",
+                                {"release_commit_sha": actual, "head_sha": head}))
+        if require_immutable_release:
+            immutable = release is not None and release.get("immutable") is True
+            checks.append(Check("immutable_release", "pass" if immutable else "fail",
+                                "GitHub reports the latest release as immutable." if immutable else
+                                "GitHub does not report an immutable latest release.",
+                                "Review immutable release settings and validate the release attestation with GitHub CLI.",
+                                {"immutable": release.get("immutable") if release is not None else None,
+                                 "attestation_verified": False}))
+        if verify_local_assets is not None:
+            results = [verify_local_asset(a, verify_local_assets) for a in uploaded]
+            failed = not results or any(r["status"] != "pass" for r in results)
+            checks.append(Check("local_asset_integrity", "fail" if failed else "pass",
+                                "One or more local release assets could not be verified." if failed else
+                                "Local asset sizes and SHA-256 digests match GitHub release metadata.",
+                                "Obtain the expected files from a trusted source and verify their provenance.",
+                                {"assets": results, "digest_source": "GitHub release asset metadata"}))
 
     pulls = api.get(base + "/pulls", state="open", per_page=100)
     checks.append(Check("open_pull_requests", "info", f"{len(pulls)}"
@@ -421,21 +465,27 @@ def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
     final_head = branch_head(api, base, branch)
     consistent = final_head == head
     checks.append(Check("head_consistency", "pass" if consistent else "fail",
-                        "Default branch commit remained unchanged during inspection." if consistent else
-                        "Default branch advanced during the inspection; results are stale.",
+                        "Selected branch commit remained unchanged during inspection." if consistent else
+                        "Selected branch advanced during the inspection; results are stale.",
                         "Run a fresh inspection against the new head before taking action.",
                         {"initial_sha": head, "observed_final_sha": final_head,
                          "url": f"https://github.com/{repo}/commit/{final_head}"}))
     counts = {s: sum(check.status == s for check in checks) for s in ("pass", "fail", "warn", "info")}
     return {"schema_version": "1", "tool_version": VERSION, "repository": repo,
-            "branch": clean(branch), "head_sha": head, "counts": counts,
+            "branch": branch, "head_sha": head, "phase": phase, "counts": counts,
+            "policy": {"expected_tag": expected_tag, "required_assets": sorted(set(required_assets)),
+                       "required_workflows": sorted(set(required_workflows)),
+                       "required_checks": sorted(set(required_checks)), "require_release_head": require_release_head,
+                       "require_immutable_release": require_immutable_release,
+                       "local_asset_verification": verify_local_assets is not None},
             "checks": [asdict(c) for c in checks],
             "result": "fail" if counts["fail"] else "warn" if counts["warn"] else "pass"}
 
 
 def print_report(report: dict) -> None:
-    print(f'{report["repository"]} @ {report["branch"]} ({report["head_sha"][:12]})')
-    for check in report["checks"]:
+    print(f'{report["repository"]} @ {report["branch"]} ({report["head_sha"][:12]}) · {report.get("phase", "published")}')
+    print(" | ".join(f"{name.upper()} {report['counts'][name]}" for name in ("fail", "warn", "pass", "info")))
+    for check in sorted(report["checks"], key=lambda c: {"fail": 0, "warn": 1, "info": 2, "pass": 3}[c["status"]]):
         print(f'[{check["status"].upper():4}] {check["id"]}: {check["summary"]}')
         print(f'       Next: {check["next_action"]}')
         if check["id"] == "latest_release" and check["evidence"].get("tag"):
@@ -443,7 +493,7 @@ def print_report(report: dict) -> None:
         if check["id"] == "current_ci":
             for run in check["evidence"]["runs"]:
                 print(f'       #{run["id"]} {run["name"]}: '
-                      f'{run["conclusion"] or run["status"]}')
+                      f'{clean(run["conclusion"] or run["status"])}')
     print("Result: " + report["result"].upper())
 
 
@@ -453,6 +503,9 @@ def main(argv=None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON only.")
     parser.add_argument("--strict", action="store_true", help="Treat warnings as exit code 1.")
     parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--phase", choices=("candidate", "published"), help="Candidate checks CI before publication; published checks release metadata.")
+    parser.add_argument("--branch", help="Inspect an exact branch instead of the default branch.")
+    parser.add_argument("--expected-head", help="Require an exact 40-character branch commit SHA.")
     parser.add_argument("--expected-tag", help="Require the latest stable release to match this tag.")
     parser.add_argument("--require-asset", action="append", default=[], metavar="GLOB",
                         help="Require an uploaded non-empty asset matching this case-sensitive glob. Repeatable.")
@@ -496,7 +549,10 @@ def main(argv=None) -> int:
                          required_workflows=tuple(args.require_workflow), required_checks=tuple(args.require_check),
                          require_release_head=args.require_release_head,
                          verify_local_assets=args.verify_local_assets,
-                         require_immutable_release=args.require_immutable_release)
+                         require_immutable_release=args.require_immutable_release,
+                         phase=args.phase or policy.get("phase", "published"),
+                         branch=args.branch if args.branch is not None else policy.get("branch"),
+                         expected_head=args.expected_head if args.expected_head is not None else policy.get("expected_head"))
     except (ApiError, ValueError, KeyError, TypeError, AttributeError) as exc:
         message = str(exc) if isinstance(exc, (ApiError, ValueError)) else "Unexpected GitHub response schema."
         if args.json:

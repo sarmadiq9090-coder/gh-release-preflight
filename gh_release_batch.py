@@ -54,6 +54,7 @@ def inspect_entry(entry: dict, make_api: Callable, *, strict: bool = False,
             required_checks=tuple(policy.get("required_checks", [])),
             require_release_head=policy.get("require_release_head", False),
             require_immutable_release=policy.get("require_immutable_release", False),
+            phase=policy.get("phase", "published"), branch=policy.get("branch"), expected_head=policy.get("expected_head"),
         )
     except (preflight.ApiError, ValueError, KeyError, TypeError, AttributeError) as exc:
         message = str(exc) if isinstance(exc, (preflight.ApiError, ValueError)) else "Unexpected GitHub response schema."

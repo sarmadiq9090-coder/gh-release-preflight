@@ -1,14 +1,21 @@
 # Roadmap
 
-The project focuses on deterministic, read-only release decisions for humans and coding agents. It intentionally complements GitHub CLI, Release Please, OpenSSF Scorecard and actionlint rather than reimplementing them.
+The project focuses on deterministic, read-only release decisions for humans and
+coding agents, complementing GitHub CLI, Release Please, OpenSSF Scorecard and
+actionlint.
 
-## Prioritized next steps
+## Implemented in the unreleased 0.3.0 candidate
 
-1. A separate candidate-release phase that can inspect an exact commit before the first release.
-2. Bounded CI polling pinned to the expected commit, with pending/timeout states.
-3. Compare reports and detect regressions across repository portfolios.
-4. Optional integration with official GitHub CLI signed attestation verification.
-5. GitHub job-summary Markdown output and reusable policy examples for common ecosystems.
-6. Publish a signed, reproducible wheel with SBOM and official provenance after reviewing and approving the release.
+- Candidate-phase exact-commit inspection and bounded CI watching.
+- Offline single and full batch comparison, including policy-change detection.
+- Responsive offline HTML and clearer terminal output.
+- Reproducible core wheel checks, CycloneDX SBOM, and a gated attestation and optional PyPI workflow.
+- A higher coverage gate and expanded failure-path tests.
 
-Priorities reflect independent security, quality and product review. No particular release date or certification is promised.
+## Next steps
+
+- Verify signed attestations with the official GitHub CLI and configure Trusted Publishing after maintainer approval.
+- Add optional dependency inventory for a specific installed MCP environment.
+- Add more ecosystem-specific policy examples and job-summary output if useful.
+
+Release dates, registry availability and certification are not promised.

@@ -11,6 +11,8 @@
         "tool_version": {"type": "string"},
         "repository": {"type": "string"},
         "branch": {"type": "string"},
+        "phase": {"enum": ["candidate", "published"]},
+        "policy": {"type": "object"},
         "head_sha": {"type": "string", "pattern": "^[a-fA-F0-9]{40}$"},
         "counts": {
           "type": "object",

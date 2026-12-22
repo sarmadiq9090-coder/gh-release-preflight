@@ -73,7 +73,7 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(session.initialize(), timeout=15)
                 response = await asyncio.wait_for(session.list_tools(), timeout=15)
                 tools = {tool.name: tool for tool in response.tools}
-                self.assertEqual(set(tools), {"inspect_release", "inspect_repositories"})
+                self.assertEqual(set(tools), {"inspect_release", "inspect_repositories", "wait_for_ci"})
                 for tool in tools.values():
                     annotation = tool.annotations
                     self.assertTrue(getattr(annotation, "readOnlyHint",
@@ -112,6 +112,10 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                 data = self.result_data(result)
                 self.assertEqual(data["counts"], {"pass": 1, "warn": 0, "fail": 1, "error": 1})
                 self.assertEqual(data["exit_code"], 2)
+                response = await asyncio.wait_for(session.call_tool("wait_for_ci", {
+                    "repository": "example/healthy", "required_workflows": ["Build"], "timeout": 5}), timeout=15)
+                self.assertEqual(self.result_data(response)["result"], "pass")
+
 
 
 

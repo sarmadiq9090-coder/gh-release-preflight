@@ -8,6 +8,7 @@ from typing import Any
 
 import gh_release_batch as batch
 import gh_release_preflight as preflight
+import gh_release_watch as watcher
 
 
 def check_allowlist(entries: list[dict]) -> None:
@@ -41,6 +42,21 @@ def inspect_repositories(repositories: list[dict[str, Any]], strict: bool = Fals
         return batch.error_report(str(exc))
 
 
+def wait_for_ci(repository: str, required_workflows: list[str], branch: str | None = None,
+                expected_head: str | None = None, timeout: int = 30, interval: int = 5) -> dict[str, Any]:
+    """Wait for named push workflows on a pinned SHA (maximum 120 seconds)."""
+    try:
+        repo = preflight.validate_repository(repository)
+        check_allowlist([{"repository": repo}])
+        if type(timeout) is not int or not 5 <= timeout <= 120:
+            raise ValueError("MCP timeout must be between 5 and 120 seconds.")
+        return watcher.wait_for_ci(repo, batch.api_factory(), required_workflows=required_workflows,
+                                   branch=branch, expected_head=expected_head, timeout=timeout, interval=interval)
+    except (preflight.ApiError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return {**batch.error_report(str(exc) if isinstance(exc, (preflight.ApiError, ValueError))
+                                    else "Unexpected GitHub response schema."), "exit_code": 2}
+
+
 def create_server():
     # Official SDK majors 1 and 2 have different public import/annotation names.
     try:
@@ -55,6 +71,7 @@ def create_server():
     server = MCPServer("GitHub Release Preflight")
     server.tool(annotations=annotations)(inspect_release)
     server.tool(annotations=annotations)(inspect_repositories)
+    server.tool(annotations=annotations)(wait_for_ci)
     return server
 
 
