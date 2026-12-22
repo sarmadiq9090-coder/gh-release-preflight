@@ -1,0 +1,21 @@
+{
+  "repositories": [
+    {
+      "repository": "owner/desktop-app",
+      "policy": {
+        "strict": true,
+        "expected_tag": "v1.2.3",
+        "required_workflows": ["CI"],
+        "required_assets": ["*.exe", "SHA256SUMS.txt"],
+        "require_release_head": true
+      }
+    },
+    {
+      "repository": "owner/python-library",
+      "policy": {
+        "required_checks": ["github-actions:tests"],
+        "required_assets": ["*.whl"]
+      }
+    }
+  ]
+}

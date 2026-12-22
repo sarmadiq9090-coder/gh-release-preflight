@@ -6,7 +6,7 @@ A dependency-free, read-only release health check for GitHub repositories. Built
 
 ## Quick start
 
-Requires Python 3.10+; no packages to install. Project version: **0.2.0**.
+Requires Python 3.10+; no packages to install. Project version: **0.3.0**.
 
 ```sh
 git clone https://github.com/sarmadiq9090-coder/gh-release-preflight.git
@@ -15,6 +15,15 @@ python3 gh_release_preflight.py OWNER/REPO
 ```
 
 For authenticated requests, set `GH_TOKEN` or `GITHUB_TOKEN` in your environment. Public repositories can be inspected without a token, subject to GitHub's anonymous rate limit. For private repositories, use a narrowly scoped read-only token with access to repository metadata, contents, Actions, checks, and pull requests. Never put credentials on the command line or commit them to a repository.
+
+### Install as a local command
+
+```sh
+python -m pip install .
+gh-release-preflight OWNER/REPO --json
+```
+
+The core CLI and batch scanner have no runtime dependencies. JSON Schemas and examples are repository resources, not packaged inside the wheel. Installation from source adds three entry points; only the optional MCP server needs the official MCP SDK. This project is not yet distributed through PyPI.
 
 ## AI agent usage
 
@@ -48,7 +57,56 @@ Example excerpt (illustrative, not a live repository result):
 }
 ```
 
-Use it with Codex, Claude Code, Cursor, Copilot, or any agent that can run a terminal command. No AI API, model subscription, or MCP server is required.
+Use it with Codex, Claude Code, Cursor, Copilot, or any agent that can run a terminal command. No AI API or model subscription is required.
+
+## Inspect multiple repositories
+
+```sh
+python3 gh_release_batch.py owner/desktop-app owner/python-library --json --strict
+```
+
+For different release requirements per repository, use a [batch manifest](examples/batch-manifest.json):
+
+```sh
+python3 gh_release_batch.py --manifest examples/batch-manifest.json --json --jobs 2
+```
+
+Edit the example repository names and policies first. The default report is compact: it returns each repository's result, commit, and actionable findings without repeating every successful check's evidence. Use `--full` for complete reports. Up to 20 repositories and four workers are allowed; default concurrency is two. Results retain input order. A repository access error does not erase the other results. Exit code 2 takes precedence over 1; 1 takes precedence over 0. See [batch.schema.json](batch.schema.json) for the versioned contract.
+
+For larger inventories, use a scoped read-only token and split them into batches to avoid GitHub rate limits.
+
+## Optional MCP server
+
+Install the official SDK extra in an isolated environment (Python 3.11+ recommended):
+
+```sh
+python -m pip install '.[mcp]'
+```
+
+The local stdio server exposes two read-only tools:
+
+- `inspect_release(repository, policy)`: full report for a single repository.
+- `inspect_repositories(repositories, strict, full, jobs)`: bounded multi-repository inspection; compact by default.
+
+Configure a compatible MCP client to launch the installed server. Example for clients supporting the `mcpServers` JSON format:
+
+```json
+{
+  "mcpServers": {
+    "release-preflight": {
+      "command": "/absolute/path/to/venv/bin/python",
+      "args": ["-m", "gh_release_mcp"],
+      "env": {
+        "GH_PREFLIGHT_ALLOWED_REPOS": "owner/desktop-app,owner/python-library"
+      }
+    }
+  }
+}
+```
+
+On Windows, use the absolute path to your virtual environment's `Scripts/python.exe`. Configure any GitHub token through the client's secure environment mechanism, never in committed JSON. The optional `GH_PREFLIGHT_ALLOWED_REPOS` is a comma-separated exact repository allowlist (case-insensitive); an explicitly empty value denies every repository. Without it, the server can inspect any repository the token has permission to read. Use a narrowly scoped token.
+
+The MCP tools do not accept local filenames, execute commands, download assets, or make GitHub writes. Local hash verification remains a CLI-only operation. This server uses stdio only; it does not open a network listener. See the [official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). SDK compatibility is checked separately in CI.
 
 ## Enforce a release policy
 
@@ -70,7 +128,7 @@ Or copy [examples/release-policy.json](examples/release-policy.json) and adapt i
 python3 gh_release_preflight.py OWNER/REPO --policy release-policy.json --json
 ```
 
-The policy supports `strict`, `expected_tag`, `required_workflows`, `required_checks`, `required_assets`, `require_release_head`, and `require_immutable_release`. Command-line list options add requirements; boolean switches can make policy stricter, and an explicit `--expected-tag` overrides the policy's tag. Unknown keys and invalid types are rejected. Policies are data, not executable code.
+The policy supports `strict`, `expected_tag`, `required_workflows`, `required_checks`, `required_assets`, `require_release_head`, and `require_immutable_release`. Required app-qualified check names match the exact application slug and check name; incomplete mandatory-check data fails closed. Command-line list options add requirements; boolean switches can make policy stricter, and an explicit `--expected-tag` overrides the policy's tag. Unknown keys and invalid types are rejected. Policies are data, not executable code.
 
 Use `--require-release-head` only when the latest release is intentionally expected to be on the exact current default-branch head. Use `--require-immutable-release` if immutable releases are part of your policy.
 
@@ -98,6 +156,7 @@ This hashes local copies of all observed non-empty uploaded assets and compares 
 | `immutable_release` | Optional check of GitHub-reported immutability; no attestation verification |
 | `local_asset_integrity` | Optional size and SHA-256 verification of already downloaded local release assets |
 | `open_pull_requests` | Open PR numbers and an observed count; informational only |
+| `head_consistency` | Re-read the exact branch ref to detect a changed head during inspection |
 
 Status values are `pass`, `fail`, `warn`, and `info`. The overall result ignores informational checks and uses the highest severity.
 
@@ -157,7 +216,7 @@ Run this in a separate scheduled/manual diagnostic workflow for a target reposit
 python3 -m unittest discover -v
 ```
 
-Tests use mocked GitHub responses and do not require a token or network access. Contributions and issue reports are welcome.
+Tests use mocked GitHub responses and do not require a token or network access. If the optional MCP SDK is installed, tests also exercise real stdio tool discovery and argument validation in a subprocess. CI tests the core on Windows, Linux, and macOS and checks both supported MCP SDK majors separately. See [QUALITY.md](QUALITY.md) for the release-assurance checklist and [ROADMAP.md](ROADMAP.md) for next steps. Contributions and issue reports are welcome.
 
 ## License
 

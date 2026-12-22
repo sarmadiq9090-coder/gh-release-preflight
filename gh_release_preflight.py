@@ -5,17 +5,19 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import http.client
 import json
 import os
 import re
 import sys
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 API = "https://api.github.com"
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+\Z")
 SHA_RE = re.compile(r"[0-9a-fA-F]{40}\Z")
@@ -62,7 +64,7 @@ class GitHub:
                     raise ApiError("GitHub response exceeded the 8 MiB safety limit.")
                 try:
                     return json.loads(raw)
-                except (ValueError, UnicodeError) as exc:
+                except (ValueError, UnicodeError, RecursionError) as exc:
                     raise ApiError("GitHub returned invalid JSON.") from exc
         except HTTPError as exc:
             hints = {
@@ -73,7 +75,7 @@ class GitHub:
             }
             message = hints.get(exc.code, "GitHub returned an unexpected HTTP error.")
             raise ApiError(f"HTTP {exc.code}: {message}", exc.code) from None
-        except (URLError, TimeoutError, OSError):
+        except (URLError, TimeoutError, OSError, http.client.HTTPException):
             raise ApiError("Network request failed. Check connectivity and retry.") from None
 
 
@@ -119,15 +121,40 @@ def verify_local_asset(asset: dict, directory: Path) -> dict:
         return {**result, "reason": "unsafe_asset_name"}
     try:
         path = directory / name
-        if path.is_symlink() or not path.is_file() or path.resolve().parent != directory:
+        expected_size = asset["size"]
+        if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size <= 0:
+            return {**result, "reason": "invalid_asset_size"}
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or path.resolve().parent != directory:
             return {**result, "reason": "missing_or_unsafe_local_file"}
-        if path.stat().st_size != asset["size"]:
-            return {**result, "reason": "size_mismatch"}
-        hasher = hashlib.sha256()
-        with path.open("rb") as source:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as source:
+            opened = os.fstat(source.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                return {**result, "reason": "local_file_changed"}
+            if opened.st_size != expected_size:
+                return {**result, "reason": "size_mismatch"}
+            hasher = hashlib.sha256()
+            remaining = expected_size
+            while remaining:
+                block = source.read(min(remaining, 1024 * 1024))
+                if not block:
+                    return {**result, "reason": "local_file_changed"}
                 hasher.update(block)
+                remaining -= len(block)
+            if source.read(1):
+                return {**result, "reason": "local_file_changed"}
+            after = os.fstat(source.fileno())
+            current = path.lstat()
+            if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
+                    opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) or (
+                    current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+                return {**result, "reason": "local_file_changed"}
         actual = "sha256:" + hasher.hexdigest()
+    except FileNotFoundError:
+        return {**result, "reason": "missing_or_unsafe_local_file"}
     except (OSError, ValueError):
         return {**result, "reason": "local_read_error"}
     return {**result, "status": "pass" if actual == digest.lower() else "fail",
@@ -139,49 +166,77 @@ POLICY_KEYS = {"strict", "expected_tag", "required_assets", "required_workflows"
                "required_checks", "require_release_head", "require_immutable_release"}
 
 
-def load_policy(path: Path) -> dict:
+def load_json_file(path: Path, label: str = "JSON file") -> object:
     def unique(pairs):
         value = {}
         for key, data in pairs:
             if key in value:
-                raise ValueError("Policy contains a duplicate key.")
+                raise ValueError(f"{label} contains a duplicate key.")
             value[key] = data
         return value
     try:
         with path.open("rb") as file:
             raw = file.read(65537)
         if len(raw) > 65536:
-            raise ValueError("Policy exceeds the 64 KiB size limit.")
-        policy = json.loads(raw, object_pairs_hook=unique)
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        raise ValueError("Cannot read or parse policy JSON.") from None
+            raise ValueError(f"{label} exceeds the 64 KiB size limit.")
+        return json.loads(raw, object_pairs_hook=unique)
+    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+        raise ValueError(f"Cannot read or parse {label}.") from None
+
+
+def validate_policy(policy: object) -> dict:
     if not isinstance(policy, dict) or set(policy) - POLICY_KEYS:
         raise ValueError("Policy must be a JSON object with supported keys only.")
     for key in ("strict", "require_release_head", "require_immutable_release"):
         if key in policy and not isinstance(policy[key], bool):
             raise ValueError(f"Policy {key} must be boolean.")
-    if "expected_tag" in policy and not isinstance(policy["expected_tag"], str):
-        raise ValueError("Policy expected_tag must be a string.")
+    if "expected_tag" in policy and (not isinstance(policy["expected_tag"], str) or
+                                     not policy["expected_tag"].strip() or len(policy["expected_tag"]) > 1024):
+        raise ValueError("Policy expected_tag must be a non-empty string (max 1024 characters).")
     for key in ("required_assets", "required_workflows", "required_checks"):
-        if key in policy and (not isinstance(policy[key], list) or
-                              any(not isinstance(v, str) for v in policy[key])):
-            raise ValueError(f"Policy {key} must be an array of strings.")
+        if key in policy and (not isinstance(policy[key], list) or len(policy[key]) > 50 or
+                              any(not isinstance(v, str) or not v.strip() or len(v) > 1024
+                                  for v in policy[key])):
+            raise ValueError(f"Policy {key} must contain at most 50 non-empty strings of up to 1024 characters.")
     return policy
+
+
+def load_policy(path: Path) -> dict:
+    return validate_policy(load_json_file(path, "policy JSON"))
+
+
+def validate_repository(repo: object) -> str:
+    if not isinstance(repo, str) or len(repo) > 200 or not REPO_RE.fullmatch(repo) or any(
+            p in {".", ".."} for p in repo.split("/")):
+        raise ValueError("Expected a GitHub repository in OWNER/REPO format.")
+    return repo
+
+
+def branch_head(api: GitHub, base: str, branch: str) -> str:
+    """Resolve the full heads ref, never a potentially ambiguous branch or tag name."""
+    if any(part in {"", ".", ".."} for part in branch.split("/")):
+        raise ApiError("Invalid default branch name.")
+    ref = api.get(base + "/git/ref/heads/" + quote(branch, safe="/"))
+    obj = ref.get("object", {})
+    sha = obj.get("sha")
+    if ref.get("ref") != "refs/heads/" + branch or obj.get("type") != "commit" or not isinstance(
+            sha, str) or not SHA_RE.fullmatch(sha):
+        raise ApiError("GitHub did not return the expected branch commit reference.")
+    return sha
 
 
 def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
             required_assets: tuple[str, ...] = (), required_workflows: tuple[str, ...] = (),
             required_checks: tuple[str, ...] = (), require_release_head: bool = False,
             verify_local_assets: Path | None = None, require_immutable_release: bool = False) -> dict:
-    if not REPO_RE.fullmatch(repo) or any(p in {".", ".."} for p in repo.split("/")):
-        raise ValueError("Expected a GitHub repository in OWNER/REPO format.")
+    repo = validate_repository(repo)
     base = "/repos/" + repo
     metadata = api.get(base)
     branch = metadata.get("default_branch")
     if not isinstance(branch, str) or not branch:
         raise ApiError("Repository default branch could not be determined.")
     try:
-        head = api.get(base + "/commits/" + quote(branch, safe=""))["sha"]
+        head = branch_head(api, base, branch)
     except ApiError as exc:
         if exc.status in (404, 409):
             raise ApiError("Default branch is empty or unavailable.", exc.status) from None
@@ -208,6 +263,8 @@ def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
     evidence_runs = [{
         "id": run["id"], "name": clean(run.get("name", "")),
         "status": clean(run.get("status", "")), "conclusion": run.get("conclusion"),
+        "url": f"https://github.com/{repo}/actions/runs/{run['id']}"
+               if isinstance(run["id"], int) and run["id"] > 0 else None,
     } for run in sorted(latest.values(), key=lambda r: r["id"])]
     blockers = [r for r in evidence_runs if r["status"] != "completed" or
                 r["conclusion"] not in {"success", "skipped", "neutral"}]
@@ -230,36 +287,45 @@ def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
                         {"head_sha": head, "runs": evidence_runs, "partial": partial}))
 
     if required_workflows:
-        successful_names = {run.get("name") for run in latest.values()
-                            if run.get("status") == "completed" and run.get("conclusion") == "success"}
-        missing = [name for name in required_workflows if name not in successful_names]
-        checks.append(Check("required_workflows", "fail" if missing else "pass",
-                            "Required workflows are missing or unsuccessful." if missing else
+        missing = []
+        for name in required_workflows:
+            matches = [r for r in latest.values() if r.get("name") == name]
+            if not matches or any(r.get("status") != "completed" or r.get("conclusion") != "success"
+                                  for r in matches):
+                missing.append(name)
+        failed = bool(missing) or partial
+        checks.append(Check("required_workflows", "fail" if failed else "pass",
+                            "Required workflows are missing, unsuccessful, or incompletely observed." if failed else
                             "Required workflows succeeded on the current commit.",
                             "Run or repair the missing required workflows before releasing.",
                             {"required": [clean(name) for name in required_workflows],
-                             "not_successful": [clean(name) for name in missing]}))
+                             "not_successful": [clean(name) for name in missing], "partial": partial,
+                             "url": f"https://github.com/{repo}/commit/{head}/checks"}))
 
     if required_checks:
         check_data = api.get(base + "/commits/" + head + "/check-runs", filter="latest", per_page=100)
         observed = [r for r in check_data["check_runs"] if r.get("head_sha") == head]
         unsuccessful = []
         for name in required_checks:
-            matches = [r for r in observed if r.get("name") == name or
-                       f'{(r.get("app") or {}).get("slug", "")}:{r.get("name", "")}' == name]
+            if ":" in name:
+                app, check_name = name.split(":", 1)
+                matches = [r for r in observed if (r.get("app") or {}).get("slug") == app
+                           and r.get("name") == check_name]
+            else:
+                matches = [r for r in observed if r.get("name") == name]
             if not matches or any(r.get("status") != "completed" or
                                   r.get("conclusion") != "success" for r in matches):
                 unsuccessful.append(name)
         partial_checks = check_data.get("total_count", len(observed)) > len(check_data["check_runs"])
-        status = "fail" if unsuccessful else "warn" if partial_checks else "pass"
+        status = "fail" if unsuccessful or partial_checks else "pass"
         checks.append(Check("required_check_runs", status,
                             "Required check runs are missing or unsuccessful." if unsuccessful else
-                            "Observed required check runs succeeded; results are incomplete." if partial_checks else
+                            "Required check-run evidence is incomplete." if partial_checks else
                             "Required individual check runs succeeded on the current commit.",
                             "Inspect the required job or external integration and confirm branch protection.",
                             {"required": [clean(name) for name in required_checks],
                              "not_successful": [clean(name) for name in unsuccessful],
-                             "partial": partial_checks}))
+                             "partial": partial_checks, "url": f"https://github.com/{repo}/commit/{head}/checks"}))
 
     try:
         release = api.get(base + "/releases/latest")
@@ -281,7 +347,8 @@ def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
                             "Confirm its version is the intended release.",
                             {"tag": clean(release.get("tag_name", "")),
                              "published_at": release.get("published_at"),
-                             "immutable": release.get("immutable")}))
+                             "immutable": release.get("immutable"),
+                             "url": f"https://github.com/{repo}/releases/tag/{quote(release.get('tag_name', ''), safe='')}"}))
         checks.append(Check("release_assets", "pass" if uploaded else "warn",
                             "Non-empty uploaded assets found." if uploaded else
                             "No non-empty uploaded release assets found.",
@@ -351,6 +418,14 @@ def inspect(repo: str, api: GitHub, *, expected_tag: str | None = None,
                         {"observed_count": len(pulls), "may_be_truncated": len(pulls) == 100,
                          "numbers": [p["number"] for p in pulls]}))
 
+    final_head = branch_head(api, base, branch)
+    consistent = final_head == head
+    checks.append(Check("head_consistency", "pass" if consistent else "fail",
+                        "Default branch commit remained unchanged during inspection." if consistent else
+                        "Default branch advanced during the inspection; results are stale.",
+                        "Run a fresh inspection against the new head before taking action.",
+                        {"initial_sha": head, "observed_final_sha": final_head,
+                         "url": f"https://github.com/{repo}/commit/{final_head}"}))
     counts = {s: sum(check.status == s for check in checks) for s in ("pass", "fail", "warn", "info")}
     return {"schema_version": "1", "tool_version": VERSION, "repository": repo,
             "branch": clean(branch), "head_sha": head, "counts": counts,

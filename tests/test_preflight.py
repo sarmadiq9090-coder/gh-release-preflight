@@ -38,8 +38,8 @@ class FakeAPI:
 
     def get(self, path, **params):
         self.calls.append((path, params))
-        if path.endswith("/commits/main"):
-            return {"sha": HEAD}
+        if path.endswith("/git/ref/heads/main"):
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": HEAD}}
         if path.endswith("/actions/runs"):
             return {"workflow_runs": self.runs, "total_count": self.total}
         if path.endswith("/check-runs"):
@@ -297,6 +297,65 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(check["evidence"]["attestation_verified"])
         report = p.inspect("example/project", FakeAPI(), require_immutable_release=True)
         self.assertEqual(report["result"], "fail")
+
+    def test_app_qualified_check_cannot_be_spoofed_by_name(self):
+        api = FakeAPI(checks=[{"name": "github-actions:Unit tests", "head_sha": HEAD,
+                               "status": "completed", "conclusion": "success",
+                               "app": {"slug": "untrusted-app"}}])
+        report = p.inspect("example/project", api, required_checks=("github-actions:Unit tests",))
+        self.assertEqual(report["result"], "fail")
+
+    def test_duplicate_required_workflows_must_all_pass(self):
+        api = FakeAPI([run(1), run(2, conclusion="skipped", workflow=2)])
+        report = p.inspect("example/project", api, required_workflows=("Build",))
+        self.assertEqual(self.check(report, "required_workflows")["status"], "fail")
+
+    def test_partial_required_workflows_fail_closed(self):
+        report = p.inspect("example/project", FakeAPI(total=101), required_workflows=("Build",))
+        self.assertEqual(self.check(report, "required_workflows")["status"], "fail")
+
+    def test_partial_required_check_runs_fail_closed(self):
+        api = FakeAPI()
+        original = api.get
+        def partial(path, **params):
+            result = original(path, **params)
+            if path.endswith("/check-runs"):
+                result["total_count"] = 101
+            return result
+        api.get = partial
+        report = p.inspect("example/project", api, required_checks=("Unit tests",))
+        self.assertEqual(self.check(report, "required_check_runs")["status"], "fail")
+
+    def test_head_change_fails_closed(self):
+        api = FakeAPI()
+        original = api.get
+        heads = iter([HEAD, OLD])
+        def changing(path, **params):
+            if path.endswith("/git/ref/heads/main"):
+                return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": next(heads)}}
+            return original(path, **params)
+        api.get = changing
+        report = p.inspect("example/project", api)
+        self.assertEqual(self.check(report, "head_consistency")["status"], "fail")
+
+    def test_wrong_ref_not_accepted(self):
+        api = FakeAPI()
+        original = api.get
+        def wrong_ref(path, **params):
+            if path.endswith("/git/ref/heads/main"):
+                return {"ref": "refs/tags/main", "object": {"type": "commit", "sha": HEAD}}
+            return original(path, **params)
+        api.get = wrong_ref
+        with self.assertRaises(p.ApiError):
+            self.report(api)
+
+    def test_http_truncated_response_sanitized(self):
+        import http.client
+        api = p.GitHub()
+        with patch.object(api.opener, "open", side_effect=http.client.IncompleteRead(b"sensitive")):
+            with self.assertRaises(p.ApiError) as caught:
+                api.get("/repos/example/project")
+        self.assertNotIn("sensitive", str(caught.exception))
 
     def test_redirect_rejected(self):
         handler = p.NoRedirect()

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gh-release-preflight"
+version = "0.3.0"
+description = "Read-only GitHub release diagnostics for humans, CI, and coding agents"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+keywords = ["github", "release", "ci", "mcp", "agents", "devtools", "supply-chain"]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.29,<3"]
+
+[project.scripts]
+gh-release-preflight = "gh_release_preflight:main"
+gh-release-batch = "gh_release_batch:main"
+gh-release-mcp = "gh_release_mcp:main"
+
+[project.urls]
+Homepage = "https://github.com/sarmadiq9090-coder/gh-release-preflight"
+Issues = "https://github.com/sarmadiq9090-coder/gh-release-preflight/issues"
+
+[tool.setuptools]
+py-modules = ["gh_release_preflight", "gh_release_batch", "gh_release_mcp"]
