@@ -1,0 +1,9 @@
+{
+  "strict": true,
+  "expected_tag": "v1.2.3",
+  "required_workflows": ["CI"],
+  "required_checks": ["github-actions:tests"],
+  "required_assets": ["*.exe", "*.zip", "SHA256SUMS.txt", "*.cdx.json"],
+  "require_release_head": true,
+  "require_immutable_release": true
+}

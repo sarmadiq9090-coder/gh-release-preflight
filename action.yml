@@ -12,19 +12,38 @@ inputs:
     description: Treat warnings as a failing exit code
     default: "false"
     required: false
+  policy:
+    description: Optional path to a local JSON policy in the checked-out repository
+    default: ""
+    required: false
+outputs:
+  report:
+    description: Compact JSON report (also available when the inspection returns findings)
+    value: ${{ steps.inspect.outputs.report }}
 runs:
   using: composite
   steps:
     - name: Run release preflight
+      id: inspect
       shell: bash
       env:
         PREFLIGHT_PATH: ${{ github.action_path }}
         PREFLIGHT_REPOSITORY: ${{ inputs.repository }}
         PREFLIGHT_STRICT: ${{ inputs.strict }}
+        PREFLIGHT_POLICY: ${{ inputs.policy }}
       run: |
         case "$PREFLIGHT_STRICT" in
           true) args=(--strict) ;;
           false) args=() ;;
           *) echo "strict must be true or false" >&2; exit 2 ;;
         esac
-        python "$PREFLIGHT_PATH/gh_release_preflight.py" --json "${args[@]}" -- "$PREFLIGHT_REPOSITORY"
+        if [[ -n "$PREFLIGHT_POLICY" ]]; then
+          args+=(--policy "$PREFLIGHT_POLICY")
+        fi
+        report="$(mktemp)"
+        trap 'rm -f "$report"' EXIT
+        status=0
+        python "$PREFLIGHT_PATH/gh_release_preflight.py" --json "${args[@]}" -- "$PREFLIGHT_REPOSITORY" >"$report" || status=$?
+        cat "$report"
+        python -c 'import json,sys; print("report="+json.dumps(json.load(open(sys.argv[1], encoding="utf-8")), separators=(",",":")))' "$report" >> "$GITHUB_OUTPUT"
+        exit "$status"
