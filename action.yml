@@ -1,0 +1,30 @@
+name: GitHub Release Preflight
+description: Read-only, agent-friendly release diagnostics for GitHub repositories
+branding:
+  icon: check-circle
+  color: green
+inputs:
+  repository:
+    description: Repository in OWNER/REPO format
+    default: ${{ github.repository }}
+    required: false
+  strict:
+    description: Treat warnings as a failing exit code
+    default: "false"
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Run release preflight
+      shell: bash
+      env:
+        PREFLIGHT_PATH: ${{ github.action_path }}
+        PREFLIGHT_REPOSITORY: ${{ inputs.repository }}
+        PREFLIGHT_STRICT: ${{ inputs.strict }}
+      run: |
+        case "$PREFLIGHT_STRICT" in
+          true) args=(--strict) ;;
+          false) args=() ;;
+          *) echo "strict must be true or false" >&2; exit 2 ;;
+        esac
+        python "$PREFLIGHT_PATH/gh_release_preflight.py" --json "${args[@]}" -- "$PREFLIGHT_REPOSITORY"
