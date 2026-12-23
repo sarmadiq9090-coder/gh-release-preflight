@@ -15,8 +15,8 @@ permissions. The optional PyPI workflow remains separate and manual.
    digest if application source changes.
 3. Review and approve the PR; merge only after its own CI checks pass. The
    main-branch CI must then pass again. The gate verifies the same-run package,
-   checksum manifest, SBOM, source ancestry and exact main HEAD. The signing job
-   attests the wheel and SBOM; only then can the isolated release job create a
+   checksum manifest, SBOM (including its deterministic CycloneDX UUID), source ancestry and exact main HEAD. The signing job
+   attests and verifies both wheel provenance and SBOM; only then can the isolated release job create a
    lightweight tag and publish the pre-verified assets.
 4. A published version is never overwritten. A conflicting tag, incomplete
    draft, changed source, digest mismatch, failed test or unavailable evidence

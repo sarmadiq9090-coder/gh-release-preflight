@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
+from tools.check_package import sbom as generate_sbom
 from tools.verify_release_request import load_request, validate_changes, verify_artifact, verify_commit
 
 WHEEL = "gh_release_preflight-0.3.0-py3-none-any.whl"
@@ -22,9 +24,7 @@ class ReleaseRequestTests(unittest.TestCase):
         self.request = {"version": "0.3.0", "source_commit": HEAD,
                         "wheel_sha256": hashlib.sha256(b"wheel fixture").hexdigest()}
         (self.dist / WHEEL).write_bytes(b"wheel fixture")
-        sbom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [],
-                "metadata": {"component": {"name": "gh-release-preflight", "version": "0.3.0",
-                                           "hashes": [{"alg": "SHA-256", "content": self.request["wheel_sha256"]}]}}}
+        sbom = generate_sbom("gh-release-preflight", "0.3.0", self.request["wheel_sha256"])
         (self.dist / "sbom.cdx.json").write_text(json.dumps(sbom), encoding="utf-8")
         self.write_checksums()
 
@@ -51,6 +51,24 @@ class ReleaseRequestTests(unittest.TestCase):
         self.assertEqual(result["approved"], "true")
         self.assertEqual(result["wheel_sha256"], self.request["wheel_sha256"])
         (self.dist / WHEEL).write_bytes(b"changed")
+        self.write_checksums()
+        with self.assertRaises(ValueError):
+            verify_artifact(self.request, self.dist)
+
+    def test_cyclonedx_detection_and_deterministic_serial(self):
+        digest = self.request["wheel_sha256"]
+        first = generate_sbom("gh-release-preflight", "0.3.0", digest)
+        self.assertEqual(first, generate_sbom("gh-release-preflight", "0.3.0", digest))
+        self.assertEqual(first["$schema"], "https://cyclonedx.org/schema/bom-1.6.schema.json")
+        self.assertEqual(first["bomFormat"], "CycloneDX")
+        self.assertEqual(first["specVersion"], "1.6")
+        self.assertTrue(first["serialNumber"].startswith("urn:uuid:"))
+        self.assertEqual(uuid.UUID(first["serialNumber"][9:]).version, 5)
+        self.assertNotEqual(first["serialNumber"], generate_sbom("gh-release-preflight", "0.3.0", "b"*64)["serialNumber"])
+        # The exact current pinned actions/attest detector requires all three fields.
+        self.assertTrue(all(first.get(field) for field in ("bomFormat", "serialNumber", "specVersion")))
+        del first["serialNumber"]
+        (self.dist / "sbom.cdx.json").write_text(json.dumps(first), encoding="utf-8")
         self.write_checksums()
         with self.assertRaises(ValueError):
             verify_artifact(self.request, self.dist)
