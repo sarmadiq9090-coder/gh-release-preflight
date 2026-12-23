@@ -106,3 +106,155 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Check offline HTML at desktop and mobile widths
         run: python tools/check_ui.py
+  release_gate:
+    name: Approved release gate
+    needs: [tests, mcp, quality, ui]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'sarmadiq9090-coder/gh-release-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      approved: ${{ steps.verify.outputs.approved }}
+      version: ${{ steps.verify.outputs.version }}
+      wheel: ${{ steps.verify.outputs.wheel }}
+      wheel_sha256: ${{ steps.verify.outputs.wheel_sha256 }}
+      sbom_sha256: ${{ steps.verify.outputs.sbom_sha256 }}
+      manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Check explicit release request
+        id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f .github/release-request.json ]]; then
+            echo "pending=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(python tools/verify_release_request.py --request-only)
+          existing=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -c --arg tag "v$version" '[.[][] | select(.tag_name == $tag)]')
+          if [[ $(jq 'length' <<< "$existing") -gt 0 ]]; then
+            test "$(jq -r 'length == 1 and (.[0].draft == false)' <<< "$existing")" = true
+            echo "Version is already published; nothing to do."
+            echo "pending=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          test "$head" = "$GITHUB_SHA"
+          echo "pending=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        if: steps.request.outputs.pending == 'true'
+        with:
+          name: preflight-wheel
+          path: approved-dist
+      - name: Validate exact reviewed source, package and SBOM
+        id: verify
+        if: steps.request.outputs.pending == 'true'
+        run: python tools/verify_release_request.py --head "$GITHUB_SHA" --dist approved-dist --github-output "$GITHUB_OUTPUT"
+  attest_release:
+    name: Attest approved release
+    needs: release_gate
+    if: needs.release_gate.outputs.approved == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'sarmadiq9090-coder/gh-release-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: preflight-wheel
+          path: approved-dist
+      - name: Recheck approved digests
+        env:
+          WHEEL: ${{ needs.release_gate.outputs.wheel }}
+          WHEEL_SHA: ${{ needs.release_gate.outputs.wheel_sha256 }}
+          SBOM_SHA: ${{ needs.release_gate.outputs.sbom_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(sha256sum "approved-dist/$WHEEL" | cut -d' ' -f1)" = "$WHEEL_SHA"
+          test "$(sha256sum approved-dist/sbom.cdx.json | cut -d' ' -f1)" = "$SBOM_SHA"
+      - name: Sign provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: approved-dist/${{ needs.release_gate.outputs.wheel }}
+      - name: Sign SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: approved-dist/${{ needs.release_gate.outputs.wheel }}
+          sbom-path: approved-dist/sbom.cdx.json
+      - name: Verify signed provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WHEEL: ${{ needs.release_gate.outputs.wheel }}
+        run: |
+          gh attestation verify "approved-dist/$WHEEL" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+  publish_release:
+    name: Publish approved GitHub release
+    needs: [release_gate, attest_release]
+    if: needs.release_gate.outputs.approved == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'sarmadiq9090-coder/gh-release-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: approved-github-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: preflight-wheel
+          path: approved-dist
+      - name: Recheck every approved asset
+        env:
+          WHEEL: ${{ needs.release_gate.outputs.wheel }}
+          WHEEL_SHA: ${{ needs.release_gate.outputs.wheel_sha256 }}
+          SBOM_SHA: ${{ needs.release_gate.outputs.sbom_sha256 }}
+          MANIFEST_SHA: ${{ needs.release_gate.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(sha256sum "approved-dist/$WHEEL" | cut -d' ' -f1)" = "$WHEEL_SHA"
+          test "$(sha256sum approved-dist/sbom.cdx.json | cut -d' ' -f1)" = "$SBOM_SHA"
+          test "$(sha256sum approved-dist/SHA256SUMS.txt | cut -d' ' -f1)" = "$MANIFEST_SHA"
+      - name: Create exact tag and publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release_gate.outputs.version }}
+          WHEEL: ${{ needs.release_gate.outputs.wheel }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          test "$WHEEL" = "gh_release_preflight-$VERSION-py3-none-any.whl"
+          tag="v$VERSION"
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          test "$head" = "$GITHUB_SHA"
+          existing=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -r --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | length')
+          test "$existing" = 0
+          matches=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+            jq -c --arg ref "refs/tags/$tag" '[.[] | select(.ref == $ref)]')
+          if [[ $(jq 'length' <<< "$matches") == 0 ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          else
+            test "$(jq -r --arg sha "$GITHUB_SHA" 'length == 1 and (.[0].object.sha == $sha) and (.[0].object.type == "commit")' <<< "$matches")" = true
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type')" = commit
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          gh release create "$tag" "approved-dist/$WHEEL" approved-dist/SHA256SUMS.txt approved-dist/sbom.cdx.json \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "GitHub Release Preflight $VERSION" \
+            --notes "Reviewed release from commit $GITHUB_SHA. CI, reproducible core wheel, SHA-256 checksums, CycloneDX SBOM and signed build provenance verified. PyPI publication is separate."
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets,url
