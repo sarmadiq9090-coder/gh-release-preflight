@@ -1,0 +1,109 @@
+name: Kiwi Code Audit (advisory)
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kiwi-code-audit-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  audit:
+    name: Read-only audit and AI review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact inspected revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: project
+      - name: Checkout trusted Kiwi release by full commit SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: sarmadiq9090-coder/kiwi-code-audit
+          ref: 8f6abba72da3e8f3e05dd9f385b968521866df3b # v0.3.0
+          persist-credentials: false
+          path: kiwi-audit-tool
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Generate bounded audit and agent reports
+        id: audit
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/kiwi-audit-tool/src
+          PROFILE: gh-release-preflight
+          PROJECT_ID: gh-release-preflight
+          KIWI_COMMIT: 8f6abba72da3e8f3e05dd9f385b968521866df3b
+        run: |
+          set -euo pipefail
+          test "$(git -C "$GITHUB_WORKSPACE/project" rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C "$GITHUB_WORKSPACE/kiwi-audit-tool" rev-parse HEAD)" = "$KIWI_COMMIT"
+          test "$(python -P -m kiwi_code_audit.cli --version)" = "0.3.0"
+          reports=$(mktemp -d "$RUNNER_TEMP/kiwi-audit.XXXXXX")
+          echo "reports=$reports" >> "$GITHUB_OUTPUT"
+          project="$GITHUB_WORKSPACE/project"
+          audit_status=0
+          plan_status=0
+          advisor_status=0
+          python -P -m kiwi_code_audit.cli "$project" --project-id "$PROJECT_ID" --fail-on high --format json --output "$reports/audit.json" || audit_status=$?
+          python -P -m kiwi_code_audit.workspace plan "$project" --profile "$PROFILE" --output "$reports/plan.json" || plan_status=$?
+          python -P -m kiwi_code_audit.workspace review "$project" --max-groups 10 --max-locations 2 --output "$reports/advisor.json" || advisor_status=$?
+          export REPORTS="$reports" AUDIT_STATUS="$audit_status" PLAN_STATUS="$plan_status" ADVISOR_STATUS="$advisor_status"
+          python -P - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          root = Path(os.environ["REPORTS"])
+          audit = json.loads((root / "audit.json").read_text(encoding="utf-8"))
+          plan = json.loads((root / "plan.json").read_text(encoding="utf-8"))
+          advisor = json.loads((root / "advisor.json").read_text(encoding="utf-8"))
+          statuses = [int(os.environ[key]) for key in ("AUDIT_STATUS", "PLAN_STATUS", "ADVISOR_STATUS")]
+          valid = (
+              all(report.get("tool_version") == "0.3.0" for report in (audit, plan, advisor))
+              and audit.get("schema_version") == "2"
+              and plan.get("schema_version") == "plan-1"
+              and advisor.get("schema_version") == "review-1"
+              and audit.get("complete") is True
+              and (statuses[0], audit.get("result")) in {(0, "pass"), (1, "fail")}
+              and statuses[1:] == [0, 0]
+              and plan.get("result") == advisor.get("result") == "review"
+              and advisor.get("release_eligible") is False
+          )
+          with (root / "run.json").open("w", encoding="utf-8") as file:
+              json.dump({"commit": os.environ["GITHUB_SHA"], "kiwi_commit": os.environ["KIWI_COMMIT"],
+                         "profile": os.environ["PROFILE"], "audit_status": statuses[0],
+                         "plan_status": statuses[1], "advisor_status": statuses[2],
+                         "complete": valid, "advisory_only": True}, file, indent=2)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Kiwi Code Audit v0.3.0 (advisory)\n\n")
+              if not valid:
+                  summary.write("**Incomplete or invalid audit. Review the artifacts; no pass claimed.**\n")
+              else:
+                  summary.write("Audit completed. Review candidates are not confirmed vulnerabilities.\n\n")
+                  summary.write("| Severity | Candidates |\n|---|---:|\n")
+                  for level in ("critical", "high", "medium", "low", "info"):
+                      count = audit["summary"][level]
+                      if type(count) is not int or count < 0:
+                          raise ValueError("Invalid finding count")
+                      summary.write(f"| {level} | {count} |\n")
+                  summary.write("\nHigh/critical candidates require human verification; the existing release gates remain authoritative.\n")
+          if not valid:
+              raise SystemExit(2)
+          if statuses[0] == 1:
+              print("::warning::Kiwi advisory threshold exceeded. Review the audit artifact.")
+          PY
+      - name: Retain structured review artifacts
+        if: always() && steps.audit.outputs.reports != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kiwi-code-audit-${{ github.sha }}
+          path: ${{ steps.audit.outputs.reports }}/
+          if-no-files-found: error
+          retention-days: 7
