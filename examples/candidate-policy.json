@@ -1,0 +1,6 @@
+{
+  "phase": "candidate",
+  "branch": "main",
+  "strict": true,
+  "required_workflows": ["CI"]
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "release-preflight": {
+      "command": "python",
+      "args": ["-m", "gh_release_mcp"]
+    }
+  }
+}
