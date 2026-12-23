@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import venv
 import zipfile
 from email.parser import BytesParser
@@ -34,7 +35,10 @@ def build(work: Path, env: dict) -> Path:
 
 def sbom(name: str, version: str, digest: str) -> dict:
     ref = f"pkg:pypi/{name}@{version}"
-    return {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+    # Stable UUID for the same package bytes, required by GitHub's CycloneDX detector.
+    serial = uuid.uuid5(uuid.NAMESPACE_URL, f"{ref}#sha256={digest}")
+    return {"$schema": "https://cyclonedx.org/schema/bom-1.6.schema.json",
+            "bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": f"urn:uuid:{serial}", "version": 1,
             "metadata": {"component": {"type": "library", "name": name, "version": version,
                                        "bom-ref": ref, "purl": ref,
                                        "hashes": [{"alg": "SHA-256", "content": digest}]},

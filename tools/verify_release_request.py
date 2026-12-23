@@ -8,12 +8,13 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import uuid
 
 VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\Z")
 SHA = re.compile(r"[a-f0-9]{40}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 CONTROL_FILES = frozenset((".github/release-request.json", ".github/workflows/ci.yml",
-                           "tools/verify_release_request.py", "tests/test_release_request.py",
+                           "tools/verify_release_request.py", "tools/check_package.py", "tests/test_release_request.py",
                            "RELEASING.md"))
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 
@@ -81,7 +82,10 @@ def verify_artifact(request: dict, directory: Path) -> dict[str, str]:
         raise ValueError("Checksum manifest does not exactly describe the approved wheel and SBOM.")
     bom = json.loads(bounded_read(directory / "sbom.cdx.json", 65536), object_pairs_hook=unique)
     component = bom["metadata"]["component"]
-    if (bom["bomFormat"] != "CycloneDX" or bom["specVersion"] != "1.6"
+    expected_serial = f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'pkg:pypi/gh-release-preflight@{version}#sha256={digests[wheel]}')}"
+    if (bom.get("$schema") != "https://cyclonedx.org/schema/bom-1.6.schema.json"
+            or bom.get("serialNumber") != expected_serial
+            or bom["bomFormat"] != "CycloneDX" or bom["specVersion"] != "1.6"
             or component["name"] != "gh-release-preflight" or component["version"] != version
             or {"alg": "SHA-256", "content": digests[wheel]} not in component["hashes"]
             or bom["components"] != []):

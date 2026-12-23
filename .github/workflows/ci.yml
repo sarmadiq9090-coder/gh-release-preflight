@@ -194,7 +194,7 @@ jobs:
         with:
           subject-path: approved-dist/${{ needs.release_gate.outputs.wheel }}
           sbom-path: approved-dist/sbom.cdx.json
-      - name: Verify signed provenance
+      - name: Verify signed provenance and SBOM
         env:
           GH_TOKEN: ${{ github.token }}
           WHEEL: ${{ needs.release_gate.outputs.wheel }}
@@ -202,6 +202,10 @@ jobs:
           gh attestation verify "approved-dist/$WHEEL" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
             --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+          gh attestation verify "approved-dist/$WHEEL" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+            --predicate-type https://cyclonedx.org/bom
   publish_release:
     name: Publish approved GitHub release
     needs: [release_gate, attest_release]
